@@ -135,7 +135,7 @@ uv sync
 uv run python -m src.main
 ```
 
-For the full local stack on minikube, see `make help` (`dev-cluster`, `dev-redis`, `dev-backend`, `dev-frontend`).
+For the full local stack on minikube, see `make help` (`dev-cluster`, `dev-mesh` for Istio sidecars, `dev-redis`, `dev-backend`, `dev-frontend`).
 
 ### 3. Kubernetes Infrastructure
 

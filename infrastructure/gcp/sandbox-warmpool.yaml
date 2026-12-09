@@ -29,6 +29,12 @@ spec:
                 kubernetes.io/metadata.name: redis-system
         ports:
           - { protocol: TCP, port: 6379 }
+      - to:  # istiod: the Envoy sidecar fetches its certificate and config here
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: istio-system
+        ports:
+          - { protocol: TCP, port: 15012 }
       - to:  # LLM gateway (LiteLLM proxy)
           - namespaceSelector:
               matchLabels:
@@ -52,12 +58,29 @@ spec:
           requests:
             storage: 1Gi
   podTemplate:
+    metadata:
+      annotations:
+        # Istio sidecar settings for sandbox pods (sandbox-chat has istio-injection=enabled):
+        # - holdApplicationUntilProxyStarts: start the worker only once Envoy is
+        #   ready, so its first Redis connection does not race the proxy.
+        # - FORCE_IPTABLES_BINARY=legacy: istio-init defaults to the nftables
+        #   backend, which gVisor's network stack does not implement; gVisor does
+        #   implement legacy iptables (with runsc net-raw enabled, see Makefile:dev-gvisor).
+        proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true, "proxyMetadata": {"FORCE_IPTABLES_BINARY": "legacy"}}'
     spec:
       runtimeClassName: gvisor
       containers:
         - name: agent-harness
           image: ostrich-sandbox:latest
           imagePullPolicy: IfNotPresent
+          # The worker runs LLM-generated code: no Linux capabilities and no way to
+          # regain them. This matters more since runsc runs with net-raw enabled
+          # (needed by Istio's istio-init): only istio-init may open raw sockets.
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           ports:
             # Intake for dispatcher-delivered user messages (POST /deliver).
             - { name: intake, containerPort: 8080 }

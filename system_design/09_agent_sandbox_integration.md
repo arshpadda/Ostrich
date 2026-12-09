@@ -41,23 +41,20 @@ WS disconnect ─► release_sandbox(user) ─► claim deleted ─► pod torn 
 gVisor requires the **containerd** runtime, so local dev uses a dedicated profile:
 
 ```bash
-# One-time cluster bring-up
-minikube start -p ostrich --driver=docker --container-runtime=containerd
-minikube addons enable gvisor -p ostrich
-kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.5.0/manifest.yaml
-kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v0.5.0/extensions.yaml
-
-# Build + load the worker image, deploy Redis + the warm pool
-docker build -f sandbox.Dockerfile -t ostrich-sandbox:latest .
-minikube image load ostrich-sandbox:latest -p ostrich
-kubectl create namespace redis-system; kubectl apply -f infrastructure/redis-k8s.yaml
-kubectl create namespace sandbox-chat
-kubectl create secret generic ostrich-llm --from-literal=GEMINI_API_KEY=$GEMINI_API_KEY -n sandbox-chat
-kubectl apply -f infrastructure/gcp/sandbox-warmpool.yaml
-
-# Run the app (see `make dev-backend` / `make dev-frontend`)
-kubectl port-forward -n redis-system svc/redis 6380:6379   # control plane -> in-cluster Redis
+make dev-cluster   # minikube (containerd) + gVisor + agent-sandbox + Redis (with generated auth) + warm pool
+make dev-mesh      # optional: Istio + an Envoy sidecar in every sandbox pod (ISTIO_MODE=init|cni)
+make dev-redis     # separate shell: control plane -> in-cluster Redis on localhost:6380
+make dev-backend; make dev-frontend
 ```
+`make dev-gvisor` (run by `dev-cluster`) installs runsc from a pinned, checksum-verified gVisor release tarball (`GVISOR_RELEASE`).
+The minikube `gvisor` addon still configures containerd and the RuntimeClass, but its own download fetches raw binaries that gVisor no longer publishes.
+`dev-gvisor` also enables runsc `net-raw` (`/etc/containerd/runsc.toml`), which Istio's `istio-init` needs to program iptables inside the gVisor sandbox.
+
+Istio sidecars under gVisor (verified with Istio 1.32.1 and gVisor `release-20261207`):
+- Redirection uses the `istio-init` container (`ISTIO_MODE=init`, the default). istio-cni does not work: its node agent cannot reach the gVisor pod's network namespace, so `istio-validation` fails.
+- `istio-init` must use legacy iptables (`FORCE_IPTABLES_BINARY=legacy` in the SandboxTemplate's `proxy.istio.io/config`); its default nftables backend fails with `Failed to initialize nft: Protocol not supported`.
+- The sandbox worker runs as UID 10001 (never 1337, the sidecar's UID, whose traffic Istio does not redirect) with all capabilities dropped, so only `istio-init` can use raw sockets.
+- Changing the SandboxTemplate does not update existing warm sandboxes: delete the `sandboxes.agents.x-k8s.io` objects (not just pods) so the pool rebuilds them.
 
 The control plane runs **locally** against the cluster via kubeconfig
 (`SANDBOX_KUBE_CONTEXT=ostrich`) and reaches the in-cluster Redis through the
