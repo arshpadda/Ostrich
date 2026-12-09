@@ -24,8 +24,8 @@ See `system_design/12_durable_delivery.md` for the full design.
 
 ```text
 Browser --WS /ws/chat--> controlplane routers/ws.py
-                           | 1. save ChatMessage (Postgres)
-                           | 2. publish to Pub/Sub topic user-messages (ordering key = sandbox name)
+                           | 1. save ChatMessage + OutboxMessage (one Postgres transaction)
+                           | 2. outbox relay (services/outbox.py) publishes to Pub/Sub topic user-messages (ordering key = sandbox name)
                            v
                          Cloud Pub/Sub --pull--> dispatcher src/main.py
                                                    | 3. check active SandboxSession
@@ -84,7 +84,7 @@ Ostrich/
 ## Global Invariants
 
 - The Redis channel name is `channel:sandbox:<sandbox name>` on both sides (`backend/src/controlplane/routers/ws.py:websocket_endpoint`, `sandbox/src/main.py:CHANNEL_NAME`). The sandbox name comes from `SandboxClaim.status.sandbox.name` and must equal the pod hostname (`sandbox/src/main.py:SANDBOX_ID`).
-- User messages are saved to Postgres before they are published to Pub/Sub (`backend/src/controlplane/routers/ws.py:websocket_endpoint`). Inbound delivery is at-least-once; the sandbox dedupes on `message_id` (`sandbox/src/delivery.py`).
+- User messages are saved to Postgres together with an outbox row (`backend/src/controlplane/routers/ws.py:websocket_endpoint`), and only the outbox relay publishes them to Pub/Sub (`backend/src/controlplane/services/outbox.py`), so a committed message survives a Pub/Sub outage or a control plane restart. Inbound delivery is at-least-once; the sandbox dedupes on `message_id` (`sandbox/src/delivery.py`).
 - The Pub/Sub ordering key is the sandbox name, so messages for one sandbox are delivered in order (`backend/src/controlplane/services/publisher.py`).
 - The final bot reply is written to Postgres by `backend/src/controlplane/routers/sandbox_callback.py` before it is pushed on Redis. `ChatMessage.in_reply_to` is unique, so a retried callback stores the reply once.
 - The reply callback is authenticated with an HMAC token over the sandbox name, message id, and expiry, signed with `CALLBACK_SIGNING_SECRET`, which only the control plane and dispatcher know (`backend/src/controlplane/core/delivery_token.py`, `dispatcher/src/tokens.py`). If the secret is unset, every callback is rejected.
@@ -165,7 +165,7 @@ kubectl apply -f infrastructure/gcp/prometheus.yaml
 The control plane exposes the following core endpoints. Interactive documentation is available at `http://localhost:8000/docs`.
 
 ### Websockets (Chat)
-- `WS /ws/chat?token=<TOKEN>`: Opens a persistent WebSocket connection. The backend authenticates the user and claims a warm Sandbox pod from the pool. User messages are saved and published to Cloud Pub/Sub; streaming frames and the final reply come back over the Redis channel.
+- `WS /ws/chat?token=<TOKEN>`: Opens a persistent WebSocket connection. The backend authenticates the user and claims a warm Sandbox pod from the pool. User messages are saved with an outbox row and published to Cloud Pub/Sub by the outbox relay; streaming frames and the final reply come back over the Redis channel.
 
 ### Internal (sandbox callback)
 - `POST /internal/sandbox/reply`: Called by a sandbox with its per-delivery callback token to store the final reply and push it live. Returns 401 for a bad or expired token.

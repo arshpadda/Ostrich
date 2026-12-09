@@ -7,11 +7,11 @@ import redis.asyncio as redis
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from firebase_admin import auth
 from opentelemetry.propagate import inject
+from tortoise.transactions import in_transaction
 
 from ..core.config import settings
-from ..database.models import ChatMessage, SandboxSession, User
+from ..database.models import ChatMessage, OutboxMessage, SandboxSession, User
 from ..services.orchestrator import claim_sandbox, release_sandbox
-from ..services.publisher import publish_user_message
 
 logger = logging.getLogger(__name__)
 
@@ -142,39 +142,41 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(...)):
             else:
                 content = data
 
-            # Save the message to DB
-            msg_obj = await ChatMessage.create(
-                user_id=user_obj.id, content=content, is_bot=False, sandbox_session=session
-            )
-
-            # Hand the message to the durable inbound queue (Cloud Pub/Sub). A
-            # dispatcher validates the user/sandbox pairing and delivers it to the
-            # pod; the sandbox replies via POST to callback_url. The OpenTelemetry
-            # trace context travels in the payload.
+            # Save the message and its outbox row in one transaction: once this
+            # commits, the outbox relay (services/outbox.py) is guaranteed to
+            # publish it to Pub/Sub, even across a Pub/Sub outage or a crash. A
+            # dispatcher then validates the user/sandbox pairing and delivers it to
+            # the pod; the sandbox replies via POST to callback_url. The
+            # OpenTelemetry trace context travels in the payload.
             trace_ctx = {}
             inject(trace_ctx)
-            body = {
-                "message_id": str(msg_obj.id),
-                "user_id": str(user_obj.id),
-                "sandbox_name": sandbox_name,
-                "content": content,
-                "trace_context": trace_ctx,
-                "callback_url": f"{settings.CONTROLPLANE_PUBLIC_URL}/internal/sandbox/reply",
-            }
             try:
-                await publish_user_message(
-                    websocket.app,
-                    sandbox_name=sandbox_name,
-                    user_id=str(user_obj.id),
-                    message_id=str(msg_obj.id),
-                    body=body,
-                )
+                async with in_transaction() as conn:
+                    msg_obj = await ChatMessage.create(
+                        user_id=user_obj.id, content=content, is_bot=False, sandbox_session=session, using_db=conn
+                    )
+                    await OutboxMessage.create(
+                        message_id=msg_obj.id,
+                        sandbox_name=sandbox_name,
+                        user_id=user_obj.id,
+                        body={
+                            "message_id": str(msg_obj.id),
+                            "user_id": str(user_obj.id),
+                            "sandbox_name": sandbox_name,
+                            "content": content,
+                            "trace_context": trace_ctx,
+                            "callback_url": f"{settings.CONTROLPLANE_PUBLIC_URL}/internal/sandbox/reply",
+                        },
+                        using_db=conn,
+                    )
             except Exception:
-                # The message is already saved; tell the user it was not delivered.
-                logger.error("Failed to publish message %s to Pub/Sub", msg_obj.id, exc_info=True)
+                # Nothing was saved, so asking the user to resend cannot duplicate it.
+                logger.error("Failed to save message for user %s", user_obj.id, exc_info=True)
                 await websocket.send_text(
-                    json.dumps({"type": "error", "message": "Could not deliver your message. Please retry."})
+                    json.dumps({"type": "error", "message": "Could not send your message. Please retry."})
                 )
+                continue
+            websocket.app.state.outbox_wakeup.set()
 
     except WebSocketDisconnect:
         pass

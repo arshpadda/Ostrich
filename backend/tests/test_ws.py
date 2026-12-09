@@ -9,7 +9,7 @@ logic deterministically without a cluster or real Redis.
 import asyncio
 import json
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -51,7 +51,12 @@ class FakeRedis:
         self.published.append((channel, data))
 
 
-def _base_patches(fake_redis, *, verify=None, chat_create=None, claim=None, release=None, session=None, publish=None):
+@asynccontextmanager
+async def _fake_transaction():
+    yield "conn"
+
+
+def _base_patches(fake_redis, *, verify=None, chat_create=None, claim=None, release=None, session=None, outbox=None):
     """Patches for the external edges; override specific ones per test."""
     user = SimpleNamespace(id=uuid.uuid4())
     fake_session = session or MagicMock(save=AsyncMock())
@@ -67,7 +72,8 @@ def _base_patches(fake_redis, *, verify=None, chat_create=None, claim=None, rele
         patch.object(ws_module, "claim_sandbox", claim or MagicMock(return_value="test-sb")),
         patch.object(ws_module, "release_sandbox", release or MagicMock()),
         patch.object(ws_module.redis, "Redis", MagicMock(return_value=fake_redis)),
-        patch.object(ws_module, "publish_user_message", publish or AsyncMock(return_value="pubsub-1")),
+        patch.object(ws_module, "in_transaction", _fake_transaction),
+        patch.object(ws_module.OutboxMessage, "create", outbox or AsyncMock()),
     ]
 
 
@@ -128,12 +134,12 @@ def test_ws_skips_own_cancel_echo():
             assert json.loads(wsconn.receive_text())["type"] == "token"  # cancel never reaches the browser
 
 
-def test_ws_user_message_goes_to_pubsub_and_cancel_bypasses_it():
+def test_ws_user_message_goes_to_outbox_and_cancel_bypasses_it():
     fake_redis = FakeRedis()
-    publish = AsyncMock(return_value="pubsub-1")
+    outbox = AsyncMock()
     msg_id = uuid.uuid4()
     create = AsyncMock(return_value=SimpleNamespace(id=msg_id))
-    patches = _base_patches(fake_redis, publish=publish, chat_create=create)
+    patches = _base_patches(fake_redis, outbox=outbox, chat_create=create)
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
@@ -144,20 +150,24 @@ def test_ws_user_message_goes_to_pubsub_and_cancel_bypasses_it():
             wsconn.send_text(json.dumps({"type": "cancel"}))
             # Round-trip a second message so both frames above are fully processed.
             wsconn.send_text(json.dumps({"type": "user_message", "content": "again"}))
-    assert publish.await_count == 2
-    first = publish.await_args_list[0].kwargs
+    assert outbox.await_count == 2
+    # The message and its outbox row are written on the same transaction.
+    assert create.await_args_list[0].kwargs["using_db"] == "conn"
+    first = outbox.await_args_list[0].kwargs
+    assert first["using_db"] == "conn"
+    assert first["message_id"] == msg_id
     assert first["sandbox_name"] == "test-sb"
-    assert first["message_id"] == str(msg_id)
+    assert first["body"]["message_id"] == str(msg_id)
     assert first["body"]["content"] == "hello"
     assert first["body"]["callback_url"].endswith("/internal/sandbox/reply")
     # Cancel went straight to Redis (not through the queue); user messages did not.
     assert [json.loads(d) for _, d in fake_redis.published] == [{"type": "cancel"}]
 
 
-def test_ws_publish_failure_tells_user():
+def test_ws_save_failure_tells_user():
     fake_redis = FakeRedis()
-    publish = AsyncMock(side_effect=RuntimeError("pubsub down"))
-    patches = _base_patches(fake_redis, publish=publish)
+    outbox = AsyncMock(side_effect=RuntimeError("db down"))
+    patches = _base_patches(fake_redis, outbox=outbox)
     with ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
@@ -182,7 +192,6 @@ def test_ws_records_and_releases_sandbox_session():
         patch.object(ws_module, "claim_sandbox", MagicMock(return_value="sb-42")),
         patch.object(ws_module, "release_sandbox", MagicMock()),
         patch.object(ws_module.redis, "Redis", MagicMock(return_value=fake_redis)),
-        patch.object(ws_module, "publish_user_message", AsyncMock(return_value="pubsub-1")),
     ]
     with ExitStack() as stack:
         for p in patches:

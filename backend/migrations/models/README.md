@@ -20,6 +20,7 @@ Each migration module exposes the same Aerich contract:
 | `2_20260612170144_add_chat_messages.py` | Creates `chat_messages` with `user_id` FK to `users` `ON DELETE CASCADE`. |
 | `3_20260630133347_add_sandbox_session.py` | Creates `sandbox_sessions` (FK `user_id` to `users` `ON DELETE CASCADE`), adds `chat_messages.sandbox_session_id` with FK `fk_chat_mes_sandbox__801c9911` `ON DELETE SET NULL`, and creates index `idx_chat_messag_user_id_ca5ec7` on `chat_messages (user_id, created_at)`. |
 | `4_20260705120000_add_chat_in_reply_to.py` | Adds nullable `chat_messages.in_reply_to UUID` and unique index `uid_chat_messag_in_repl_5d1b0c` on it; `downgrade` drops the index and the column. |
+| `5_20261209085511_add_outbox.py` | Creates `outbox_messages` (unique `message_id` FK to `chat_messages` `ON DELETE CASCADE`, `body JSONB`, `attempts INT DEFAULT 0`) and index `idx_outbox_mess_created_d5ea47` on `created_at`; `downgrade` drops the table. |
 
 ## Invariants
 - `0_20260611171551_init.py:downgrade` returns empty SQL, so the initial migration cannot be rolled back.

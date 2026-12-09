@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from typing import Dict
 
 import redis.asyncio as redis
@@ -13,6 +14,7 @@ from .core.auth import init_firebase
 from .core.config import TORTOISE_ORM, settings
 from .core.logging_config import logging_middleware, setup_logging
 from .routers import chat, sandbox_callback, users
+from .services.outbox import run_relay
 
 # Configure structured JSON logging
 logger = setup_logging()
@@ -27,9 +29,16 @@ async def lifespan(app: FastAPI):
     app.state.redis_pool = redis.ConnectionPool.from_url(
         settings.REDIS_URL, decode_responses=True, health_check_interval=30
     )
+    # The outbox relay is the only Pub/Sub publisher of user messages; routers/ws.py
+    # sets outbox_wakeup after committing one so it goes out at once.
+    app.state.outbox_wakeup = asyncio.Event()
+    relay_task = asyncio.create_task(run_relay(app))
     try:
         yield
     finally:
+        relay_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await relay_task
         await app.state.redis_pool.disconnect()
 
 

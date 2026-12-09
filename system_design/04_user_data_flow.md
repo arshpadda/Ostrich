@@ -16,7 +16,7 @@ The architecture strictly avoids putting heavy LLM execution logic into the API 
 
 ### 3. Durable Message Exchange
 The Control Plane acts as a router and never runs the agent.
-When the user sends a message, the Control Plane saves it to PostgreSQL and publishes it to the Cloud Pub/Sub topic `user-messages` with the sandbox name as the ordering key.
+When the user sends a message, the Control Plane saves it to PostgreSQL together with an outbox row in one transaction, and its outbox relay publishes it to the Cloud Pub/Sub topic `user-messages` with the sandbox name as the ordering key.
 A separate Dispatcher validates that the user has an active session on that sandbox and POSTs the message to the pod's intake endpoint.
 It acks the Pub/Sub message only when the sandbox answers 202, so undelivered messages are retried and eventually dead-lettered.
 

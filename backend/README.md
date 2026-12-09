@@ -6,14 +6,14 @@ Core Python application code for the Ostrich platform.
 `backend/` is the `ostrich-app` project (`pyproject.toml`): the FastAPI control plane plus its Aerich database migrations.
 It has no source files of its own; code lives in `src/` and schema history in `migrations/`.
 The control plane authenticates users with Firebase, stores data in Postgres through Tortoise ORM, claims a per-user Kubernetes sandbox, and bridges WebSocket chat to the sandbox.
-User messages are published to Cloud Pub/Sub (`src/controlplane/services/publisher.py:publish_user_message`) and a separate dispatcher delivers them to the sandbox over HTTP.
+User messages are committed with a transactional outbox row and published to Cloud Pub/Sub by the outbox relay (`src/controlplane/services/outbox.py`), and a separate dispatcher delivers them to the sandbox over HTTP.
 The sandbox's final reply arrives through the token-authenticated `POST /internal/sandbox/reply` (`src/controlplane/routers/sandbox_callback.py:sandbox_reply`), which persists it before pushing it live.
 Redis pub/sub carries only live `token`/`tool_call`/final reply frames and `cancel`.
 See `system_design/12_durable_delivery.md` at the repository root.
 
 ## Subdirectories & Boundaries
 - src: [./src/README.md](./src/README.md) - Entry point `src/main.py:start` and the `controlplane` FastAPI app (`/users`, `/chat`, `/ws/chat`, `/internal/sandbox/reply`, `/livez`, `/readyz`, `/health`).
-- migrations: [./migrations/README.md](./migrations/README.md) - Aerich migration history for the `users`, `chat_messages` (including the unique `in_reply_to` column), `sandbox_sessions`, and `aerich` tables, configured by `[tool.aerich]` in `pyproject.toml`.
+- migrations: [./migrations/README.md](./migrations/README.md) - Aerich migration history for the `users`, `chat_messages` (including the unique `in_reply_to` column), `sandbox_sessions`, `outbox_messages`, and `aerich` tables, configured by `[tool.aerich]` in `pyproject.toml`.
 - tests (not documented here): pytest suite; `tests/conftest.py` sets `PROJECT_ID=test`, `DATABASE_URL=sqlite://:memory:`, and `GENERATE_SCHEMAS=True`.
 - scripts (not documented here): ad hoc manual scripts named `test_*.py`.
 
