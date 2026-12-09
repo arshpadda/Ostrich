@@ -9,8 +9,8 @@ High-volume, disposable traffic (token and tool_call frames, cancel) stays on Re
 ## Overview
 ```
  Browser ──WS──► Control Plane (Cloud Run)
-                   │ 1. save ChatMessage (Postgres)
-                   │ 2. publish (ordering key = sandbox name)
+                   │ 1. save ChatMessage + OutboxMessage (one Postgres transaction)
+                   │ 2. outbox relay publishes, deletes the row on ack (ordering key = sandbox name)
                    ▼
               Cloud Pub/Sub  topic user-messages
                    ▼  pull subscription (ordered, DLQ after 10 attempts)
@@ -28,10 +28,14 @@ Cancel does not use the queue.
 The control plane publishes `{"type":"cancel"}` straight to `channel:sandbox:<name>` so it can interrupt a running turn instead of waiting behind it.
 
 ## Guarantees
+- **A committed message always reaches Pub/Sub.**
+  The control plane never publishes from the WebSocket handler: it commits the message and an `outbox_messages` row together, and the outbox relay (`services/outbox.py`) publishes pending rows oldest first, deleting each on ack.
+  A Pub/Sub outage of any length, or a control plane crash or redeploy, only delays delivery; the next relay drain (on any replica) picks the row up.
 - **Inbound is at-least-once.**
-  Pub/Sub retries until the sandbox answers 202.
+  The relay may republish a row if it crashes between the ack and the delete, and Pub/Sub retries until the sandbox answers 202.
   The sandbox dedupes on `message_id`, so a redelivery never runs a turn twice.
 - **Per-sandbox ordering.**
+  The relay publishes each sandbox's rows in `created_at` order and holds back the rest of a sandbox's rows after a failure; on Postgres one replica drains at a time (transaction-scoped advisory lock).
   The ordering key is the sandbox name, and the sandbox starts queued messages strictly in order.
 - **The reply is durable before it is visible.**
   `POST /internal/sandbox/reply` writes to Postgres first, then pushes live.
@@ -51,7 +55,8 @@ The control plane publishes `{"type":"cancel"}` straight to `channel:sandbox:<na
 ## Failure behaviour
 | Failure | Result |
 |---|---|
-| Pub/Sub publish fails | User gets an error frame, message stays in Postgres. |
+| Pub/Sub publish fails, or the control plane dies before publishing | No error to the user; the outbox row stays (with `attempts` and `last_error`) and the relay retries on every new message and on a backoff timer (2s, up to 30s) until Pub/Sub accepts it. |
+| Saving the message fails | Nothing is stored; the user gets an error frame and can resend without creating a duplicate. |
 | Sandbox not up yet / unreachable | Dispatcher nacks, Pub/Sub retries with backoff (2s to 60s), dead-letters after 10 attempts to `user-messages-dlq`. |
 | Session released while queued | Dispatcher acks and drops (the message is in Postgres, nothing to deliver it to). |
 | Reply callback fails | Sandbox retries 6 times with backoff. If all fail it still sends a live frame, logs an error, and the reply is not in history. |
@@ -61,6 +66,7 @@ The control plane publishes `{"type":"cancel"}` straight to `channel:sandbox:<na
 ## Components
 | Component | Path |
 |---|---|
+| Outbox (model, relay) | `backend/src/controlplane/database/models.py:OutboxMessage`, `backend/src/controlplane/services/outbox.py` |
 | Publisher | `backend/src/controlplane/services/publisher.py` |
 | Reply callback | `backend/src/controlplane/routers/sandbox_callback.py` |
 | Token (control plane side) | `backend/src/controlplane/core/delivery_token.py` |
@@ -86,3 +92,4 @@ The control plane publishes `{"type":"cancel"}` straight to `channel:sandbox:<na
 - The in-cluster DNS name for a claimed sandbox (`<sandbox_name>.sandbox-chat.svc.cluster.local`) has not been confirmed against agent-sandbox; adjust `SANDBOX_URL_TEMPLATE` if the controller exposes it differently.
 - The control plane's Cloud Run host must be added to `infrastructure/gcp/istio-egress-policy.yaml` so sandboxes can post replies in production.
 - A `/readyz` check for Pub/Sub reachability is not implemented yet.
+- No metric or alert on outbox backlog yet; the age of the oldest `outbox_messages` row is the signal to export.

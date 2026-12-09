@@ -14,7 +14,7 @@ from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
-from pythonjsonlogger import jsonlogger
+from pythonjsonlogger.json import JsonFormatter
 
 # Context variables to hold request-scoped metadata
 request_id_context = contextvars.ContextVar("request_id", default="")
@@ -53,7 +53,7 @@ def setup_logging():
 
     # Use python-json-logger to format the LogRecord as JSON
     # We rename 'levelname' to 'severity' for GCP Cloud Logging compatibility
-    formatter = jsonlogger.JsonFormatter(
+    formatter = JsonFormatter(
         "%(asctime)s %(levelname)s %(name)s %(message)s %(request_id)s %(user_id)s",
         rename_fields={"levelname": "severity", "asctime": "timestamp"},
     )

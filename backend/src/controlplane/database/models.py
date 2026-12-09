@@ -66,3 +66,28 @@ class ChatMessage(models.Model):
 
     def __str__(self) -> str:
         return f"Message by {self.user_id} at {self.created_at}"
+
+
+class OutboxMessage(models.Model):
+    """A user message committed but not yet published to Pub/Sub (transactional outbox).
+
+    Written in the same transaction as its ChatMessage, so a committed message
+    always has a pending publish. The relay (services/outbox.py) publishes rows
+    in created_at order and deletes each one once Pub/Sub acks it.
+    """
+
+    id = fields.UUIDField(primary_key=True)
+    message = fields.OneToOneField("models.ChatMessage", related_name="outbox", on_delete=fields.CASCADE)
+    sandbox_name = fields.CharField(max_length=255)  # Pub/Sub ordering key
+    user_id = fields.UUIDField()
+    body = fields.JSONField()  # exact Pub/Sub payload
+    attempts = fields.IntField(default=0)
+    last_error = fields.TextField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        table = "outbox_messages"
+        ordering = ["created_at"]
+
+    def __str__(self) -> str:
+        return f"Outbox {self.message_id} -> {self.sandbox_name}"
