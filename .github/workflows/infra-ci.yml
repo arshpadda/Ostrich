@@ -1,0 +1,71 @@
+name: Infra CI
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - "infrastructure/**"
+      - ".github/workflows/infra-ci.yml"
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "infrastructure/**"
+      - ".github/workflows/infra-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: [ gcp, aws ]
+
+    defaults:
+      run:
+        working-directory: infrastructure/${{ matrix.stack }}
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: "1.15.6"
+
+    - name: Terraform fmt
+      run: terraform fmt -check -recursive -diff
+
+    # ponytail: no backend and no cloud credentials, so this checks syntax and
+    # provider schemas only. Add a `terraform plan` job once state lives in GCS.
+    - name: Terraform init
+      run: terraform init -backend=false -input=false
+
+    - name: Terraform validate
+      run: terraform validate -no-color
+
+  kubernetes-manifests:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install kubeconform
+      env:
+        KUBECONFORM_VERSION: v0.6.7
+      run: |
+        curl -sSfL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+          | tar xz -C /usr/local/bin kubeconform
+
+    # Core kinds use the upstream Kubernetes schemas; Istio's ServiceEntry comes
+    # from the datreeio CRD catalog. The agent-sandbox CRDs (SandboxTemplate,
+    # SandboxWarmPool) have no public schema, so they are skipped explicitly
+    # rather than hidden behind -ignore-missing-schemas.
+    - name: Validate manifests
+      run: |
+        kubeconform -strict -summary -output text \
+          -schema-location default \
+          -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+          -skip SandboxTemplate,SandboxWarmPool \
+          infrastructure
