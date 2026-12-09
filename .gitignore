@@ -155,3 +155,6 @@ terraform.rc
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# Local control-plane database created by `make dev-backend`
+backend/ostrich_local.db

@@ -23,13 +23,27 @@ PROFILE ?= ostrich
 PUBSUB_EMULATOR_HOST ?= localhost:8085
 DEV_CALLBACK_SECRET ?= dev-only-secret
 SANDBOX_VERSION ?= v0.5.0
+KUBECTL = kubectl --context $(PROFILE)
+# gVisor release installed into the minikube node. The minikube gvisor addon still
+# configures containerd and the RuntimeClass, but it downloads raw runsc binaries
+# that gVisor no longer publishes (releases now ship as gvisor.tar.bz2), leaving
+# an error page where the shim should be. See dev-gvisor.
+GVISOR_RELEASE ?= 20261207
+# Istio (Helm charts from Istio's official repo), pinned. ISTIO_MODE picks how pod
+# traffic is redirected into the Envoy sidecar: init (istio-init container, needs
+# NET_ADMIN) or cni (istio-cni node agent). Sandboxes run under gVisor, where only
+# init works (see system_design/09_agent_sandbox_integration.md).
+ISTIO_VERSION ?= 1.32.1
+ISTIO_MODE ?= init
+ISTIO_HELM = helm --kube-context $(PROFILE)
 
-.PHONY: deploy help dev-cluster dev-redis dev-backend dev-frontend dev-pubsub dev-pubsub-init dev-kube-proxy dev-dispatcher
+.PHONY: deploy help dev-cluster dev-gvisor dev-mesh dev-redis dev-backend dev-frontend dev-pubsub dev-pubsub-init dev-kube-proxy dev-dispatcher
 
 help:
 	@echo "Available commands:"
 	@echo "  make deploy        - Deploys the controlplane to GCP Cloud Run"
 	@echo "  make dev-cluster   - Bring up the local minikube 'ostrich' profile + agent-sandbox + warm pool"
+	@echo "  make dev-mesh      - Install Istio $(ISTIO_VERSION) and inject an Envoy sidecar into every sandbox (ISTIO_MODE=init|cni)"
 	@echo "  make dev-redis     - Port-forward in-cluster Redis to localhost:6380"
 	@echo "  make dev-backend   - Run the control plane locally against the ostrich cluster"
 	@echo "  make dev-frontend  - Run the Vite frontend"
@@ -42,23 +56,69 @@ help:
 dev-cluster:
 	minikube start -p $(PROFILE) --driver=docker --container-runtime=containerd
 	minikube addons enable gvisor -p $(PROFILE)
-	kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/$(SANDBOX_VERSION)/manifest.yaml
-	kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/$(SANDBOX_VERSION)/extensions.yaml
+	$(MAKE) dev-gvisor
+	$(KUBECTL) apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/$(SANDBOX_VERSION)/manifest.yaml
+	$(KUBECTL) apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/$(SANDBOX_VERSION)/extensions.yaml
 	docker build -f sandbox.Dockerfile -t ostrich-sandbox:latest .
 	minikube image load ostrich-sandbox:latest -p $(PROFILE)
-	kubectl create namespace redis-system --dry-run=client -o yaml | kubectl apply -f -
-	kubectl apply -f infrastructure/redis-k8s.yaml
-	kubectl create namespace sandbox-chat --dry-run=client -o yaml | kubectl apply -f -
-	kubectl create secret generic ostrich-llm --from-literal=GEMINI_API_KEY=$(GEMINI_API_KEY) -n sandbox-chat --dry-run=client -o yaml | kubectl apply -f -
-	kubectl apply -f infrastructure/gcp/sandbox-warmpool.yaml
-	@echo "Cluster ready. Run 'make dev-redis' (separate shell), then 'make dev-backend' and 'make dev-frontend'."
+	$(KUBECTL) create namespace redis-system --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	$(KUBECTL) create namespace sandbox-chat --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@# Local Redis password: generated once, then reused, so re-running this target
+	@# never changes the password under a running Redis or warm pool.
+	@pw=$$($(KUBECTL) get secret redis-auth -n redis-system -o jsonpath='{.data.REDIS_PASSWORD}' 2>/dev/null | base64 -d); \
+	if [ -z "$$pw" ]; then pw=$$(openssl rand -hex 24); fi; \
+	$(KUBECTL) create secret generic redis-auth -n redis-system --from-literal=REDIS_PASSWORD=$$pw --dry-run=client -o yaml | $(KUBECTL) apply -f -; \
+	$(KUBECTL) create secret generic redis-auth -n sandbox-chat \
+		--from-literal=REDIS_URL=redis://:$$pw@redis.redis-system.svc.cluster.local:6379 --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	$(KUBECTL) apply -f infrastructure/redis-k8s.yaml
+	@$(KUBECTL) create secret generic ostrich-llm --from-literal=GEMINI_API_KEY=$(GEMINI_API_KEY) -n sandbox-chat --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	$(KUBECTL) apply -f infrastructure/gcp/sandbox-warmpool.yaml
+	@echo "Cluster ready. Optionally 'make dev-mesh'. Then 'make dev-redis' (separate shell), 'make dev-backend' and 'make dev-frontend'."
+
+# Install runsc + containerd-shim-runsc-v1 from a pinned, checksum-verified gVisor
+# release tarball for the node's architecture. The node has no bzip2, so the
+# tarball is unpacked here and copied over as a plain tar.
+# Also turns on runsc net-raw: Istio's istio-init container programs iptables
+# inside the gVisor sandbox, which needs raw sockets (off by default in gVisor).
+# Only the init container has NET_RAW; the sandbox worker runs without it.
+dev-gvisor:
+	@set -e; arch=$$(minikube ssh -p $(PROFILE) -- uname -m | tr -d '\r'); \
+	dir=$$(mktemp -d); url=https://storage.googleapis.com/gvisor/releases/release/$(GVISOR_RELEASE)/$$arch; \
+	curl -sSfL -o $$dir/gvisor.tar.bz2 $$url/gvisor.tar.bz2; \
+	curl -sSfL -o $$dir/gvisor.tar.bz2.sha512 $$url/gvisor.tar.bz2.sha512; \
+	(cd $$dir && shasum -a 512 -c gvisor.tar.bz2.sha512); \
+	mkdir $$dir/x && tar xjf $$dir/gvisor.tar.bz2 -C $$dir/x && tar --no-xattrs -cf $$dir/gvisor.tar -C $$dir/x runsc containerd-shim-runsc-v1 gvisor-bin; \
+	minikube cp -p $(PROFILE) $$dir/gvisor.tar /tmp/gvisor.tar; \
+	minikube ssh -p $(PROFILE) -- "sudo tar xf /tmp/gvisor.tar --no-same-owner -C /usr/bin && sudo chmod 755 /usr/bin/runsc /usr/bin/containerd-shim-runsc-v1 && sudo rm -f /tmp/gvisor.tar && runsc --version | head -1"; \
+	minikube ssh -p $(PROFILE) -- 'printf "[runsc_config]\n  net-raw = \"true\"\n" | sudo tee /etc/containerd/runsc.toml >/dev/null; \
+		grep -q io.containerd.runsc.v1.options /etc/containerd/config.toml || printf "%s\n" \
+		"[plugins.\"io.containerd.grpc.v1.cri\".containerd.runtimes.runsc.options]" \
+		"  TypeUrl = \"io.containerd.runsc.v1.options\"" \
+		"  ConfigPath = \"/etc/containerd/runsc.toml\"" | sudo tee -a /etc/containerd/config.toml >/dev/null; \
+		sudo systemctl restart containerd'; \
+	rm -rf $$dir
+
+# Istio control plane + Envoy sidecar for every sandbox pod (sandbox-chat only).
+# Traffic behaviour is unchanged: Istio's default allows any outbound host.
+dev-mesh:
+	helm repo add istio https://blob.istio.io/istio-release/charts --force-update
+	$(ISTIO_HELM) upgrade --install istio-base istio/base -n istio-system --create-namespace \
+		--version $(ISTIO_VERSION) --set defaultRevision=default --wait
+	@if [ "$(ISTIO_MODE)" = "cni" ]; then \
+		$(ISTIO_HELM) upgrade --install istio-cni istio/cni -n istio-system --version $(ISTIO_VERSION) --wait; \
+	fi
+	$(ISTIO_HELM) upgrade --install istiod istio/istiod -n istio-system --version $(ISTIO_VERSION) \
+		--set pilot.cni.enabled=$(if $(filter cni,$(ISTIO_MODE)),true,false) --wait
+	$(KUBECTL) label namespace sandbox-chat istio-injection=enabled --overwrite
+	@# Injection happens at pod creation: recreate the warm sandboxes so they get the sidecar.
+	$(KUBECTL) delete pods -n sandbox-chat --all --wait=false
 
 dev-redis:
-	kubectl port-forward -n redis-system svc/redis 6380:6379 --context $(PROFILE)
+	$(KUBECTL) port-forward -n redis-system svc/redis 6380:6379
 
 dev-backend:
 	cd backend && DATABASE_URL="sqlite://ostrich_local.db" GENERATE_SCHEMAS=true \
-		PROJECT_ID=$(PROJECT_ID) REDIS_URL="redis://localhost:6380" SANDBOX_KUBE_CONTEXT=$(PROFILE) \
+		PROJECT_ID=$(PROJECT_ID) REDIS_URL="redis://:$$($(KUBECTL) get secret redis-auth -n redis-system -o jsonpath='{.data.REDIS_PASSWORD}' | base64 -d)@localhost:6380" SANDBOX_KUBE_CONTEXT=$(PROFILE) \
 		PUBSUB_EMULATOR_HOST=$(PUBSUB_EMULATOR_HOST) CALLBACK_SIGNING_SECRET=$(DEV_CALLBACK_SECRET) \
 		CONTROLPLANE_PUBLIC_URL=http://host.minikube.internal:8001 \
 		uv run uvicorn src.controlplane.server:app --port 8001

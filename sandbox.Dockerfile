@@ -6,8 +6,11 @@ ENV PYTHONUNBUFFERED=1
 # Install system dependencies
 RUN apt-get update && apt-get install -y git curl && rm -rf /var/lib/apt/lists/*
 
-# Create workspace dir for the agent, owned by the non-root runtime user
-RUN mkdir -p /workspace && chown 1337:1337 /workspace
+# Non-root runtime user and its workspace. Never UID 1337: that is the Istio
+# sidecar's UID, and Istio deliberately does not redirect that UID's traffic
+# through Envoy, so the sandbox would bypass its sidecar.
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin sandbox \
+    && mkdir -p /workspace && chown 10001:10001 /workspace
 
 WORKDIR /app
 
@@ -24,7 +27,7 @@ COPY sandbox/system_prompt.txt .
 
 # Drop root: the agent executes LLM-generated code, so run it unprivileged
 # (defense-in-depth alongside gVisor).
-USER 1337
+USER 10001
 
 # Run the harness directly via the baked virtualenv — NOT `uv run`, which
 # re-syncs on every start and adds seconds to warm-pool cold starts.

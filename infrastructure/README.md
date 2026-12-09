@@ -29,10 +29,10 @@ infrastructure/
 ## Local Configuration: `redis-k8s.yaml`
 
 - `redis-k8s.yaml:Deployment redis` and `Service redis` - namespace `redis-system`, image `redis:7-alpine`, port 6379, 1 replica, requests 100m/128Mi, limits 200m/256Mi.
-- Invariant: `redis-k8s.yaml` starts `redis-server --requirepass $(REDIS_PASSWORD)`, sourced from Secret `redis-auth` key `REDIS_PASSWORD`. The Secret is created out-of-band and never committed. Readiness and liveness probes run `redis-cli -a "$REDIS_PASSWORD" ping`.
+- Invariant: `redis-k8s.yaml` starts `redis-server --requirepass $(REDIS_PASSWORD)`, sourced from Secret `redis-auth` key `REDIS_PASSWORD`. The Secret is never committed; locally `Makefile:dev-cluster` creates it with a generated password. Readiness and liveness probes run `redis-cli -a "$REDIS_PASSWORD" ping`.
 - Invariant: the `redis-system` namespace and port 6379 must match the egress allowances in `gcp/sandbox-network-policy.yaml` and `gcp/sandbox-warmpool.yaml`.
-- Invariant: `Makefile:dev-cluster` creates the `redis-system` namespace and applies this file but does not create the `redis-auth` Secret (it creates only `ostrich-llm`), so the Redis pod cannot start until `redis-auth` is created by hand in `redis-system`; the sandbox warm pool also needs a `redis-auth` Secret (key `REDIS_URL`) in `sandbox-chat`.
-- Invariant: `Makefile:dev-backend` sets `REDIS_URL="redis://localhost:6380"` with no password, while this Deployment runs with `--requirepass`, so the local control plane's Redis commands fail with NOAUTH; the URL is a literal in the recipe, not a make variable.
+- Invariant: `Makefile:dev-cluster` generates one local Redis password (reused if `redis-auth` already exists, so re-running never changes it) and creates `redis-auth` in `redis-system` (key `REDIS_PASSWORD`) and in `sandbox-chat` (key `REDIS_URL=redis://:<pw>@redis.redis-system.svc.cluster.local:6379`) before applying this file.
+- Invariant: `Makefile:dev-backend` reads the password from `redis-system/redis-auth` and sets `REDIS_URL=redis://:<pw>@localhost:6380` (through `make dev-redis`).
 - Side effect: no persistent volume is declared, so Redis data is lost on pod restart.
 - Consumers: `Makefile:dev-cluster` applies it; `Makefile:dev-redis` port-forwards `svc/redis` to `localhost:6380`.
 

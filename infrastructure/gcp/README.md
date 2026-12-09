@@ -7,7 +7,8 @@ This directory contains the Terraform configuration (`main.tf`) and Kubernetes m
 The deployment of the architecture follows a strict 6-phase rollout to ensure networking, state, and security boundaries are properly initialized before compute workloads are provisioned.
 
 > **Scope note (code-verified):** `main.tf` implements Phases 1, 2, 4, and 5 plus the Redis part of Phase 3, and the Cloud Pub/Sub durable-delivery queue (section "Durable delivery: Cloud Pub/Sub inbound queue" in `main.tf`, design in `system_design/12_durable_delivery.md`).
-> Cloud SQL, Firebase Data Connect, Cloud Run, the Serverless VPC Connector, and the Istio installation are not defined anywhere in this directory.
+> Cloud SQL, Firebase Data Connect, Cloud Run, and the Serverless VPC Connector are not defined anywhere in this directory.
+> Istio is installed locally by `Makefile:dev-mesh` (Helm charts, version `ISTIO_VERSION`); there is no GKE install yet.
 > The `main.tf` section comments use a different numbering ("Phase 2: Networking & Redis", "Phase 3: GKE & Workload Identity") than the phases below.
 
 ---
@@ -59,7 +60,7 @@ The control plane's service account gets `roles/pubsub.publisher` on the topic o
 
 With the infrastructure cemented, the actual application code is deployed:
 
-1. **Service Mesh**: Istio is installed on GKE (installation is not scripted here), the Kubernetes `NetworkPolicy` pair in `sandbox-network-policy.yaml` restricts sandbox egress ports and ingress (dispatcher only), and the Istio `ServiceEntry` (`istio-egress-policy.yaml`) allowlists external HTTPS hosts for Envoy.
+1. **Service Mesh**: Istio is installed with Istio's Helm charts (scripted for local minikube as `make dev-mesh`; GKE is not scripted yet), with sidecar injection on `sandbox-chat` so every sandbox pod runs an Envoy sidecar; the Kubernetes `NetworkPolicy` pair in `sandbox-network-policy.yaml` restricts sandbox egress ports and ingress (dispatcher only), and the Istio `ServiceEntry` (`istio-egress-policy.yaml`) allowlists external HTTPS hosts for Envoy.
 2. **AI Gateway**: The LiteLLM proxy (`litellm-proxy.yaml`) is deployed to the `ai-gateway` namespace, acting as the Zero-Trust broker to Google Generative AI.
 3. **Sandboxes**: `sandbox-warmpool.yaml` defines the agent-sandbox `SandboxTemplate` and `SandboxWarmPool` the control plane claims from; `controlplane-rbac.yaml` grants an in-cluster control plane rights on `SandboxClaim` objects.
    **Dispatcher**: `dispatcher.yaml` deploys the Pub/Sub consumer to the `dispatcher-system` namespace; it POSTs each message to the sandbox intake port 8080, and `sandbox-network-policy.yaml:sandbox-ingress-policy` admits only that namespace on that port.
@@ -107,7 +108,7 @@ With the infrastructure cemented, the actual application code is deployed:
 - `litellm-proxy.yaml:ConfigMap litellm-config`, `Deployment litellm-proxy`, `Service litellm-proxy` (namespace `ai-gateway`) - image `ghcr.io/berriai/litellm:main-v1.40.14`, port 4000, model alias `gemini-2.5-flash`.
 - `prometheus.yaml:ServiceAccount/ClusterRole/ClusterRoleBinding prometheus`, `ConfigMap prometheus-config`, `Deployment prometheus`, `Service prometheus` (namespace `observability`) - port 9090, scrape job `kubernetes-pods`.
 - `sandbox-network-policy.yaml:NetworkPolicy sandbox-egress-policy` and `NetworkPolicy sandbox-ingress-policy` (namespace `sandbox-chat`, both `podSelector app: sandbox`).
-- `sandbox-warmpool.yaml:SandboxTemplate ostrich-sandbox-template`, `SandboxWarmPool ostrich-warmpool` (namespace `sandbox-chat`, API `extensions.agents.x-k8s.io/v1beta1`) - container `agent-harness`, image `ostrich-sandbox:latest`, `runtimeClassName: gvisor`, container port `intake` 8080 (`POST /deliver`), `METRICS_PORT=8000`, 1Gi `workspace` PVC at `/workspace`.
+- `sandbox-warmpool.yaml:SandboxTemplate ostrich-sandbox-template`, `SandboxWarmPool ostrich-warmpool` (namespace `sandbox-chat`, API `extensions.agents.x-k8s.io/v1beta1`) - container `agent-harness`, image `ostrich-sandbox:latest` (runs as UID 10001), `runtimeClassName: gvisor`, worker `securityContext` (non-root, no privilege escalation, all capabilities dropped), pod annotation `proxy.istio.io/config` (`holdApplicationUntilProxyStarts: true`, and `proxyMetadata.FORCE_IPTABLES_BINARY=legacy` because gVisor implements legacy iptables but not nftables), egress to `istio-system:15012` for the sidecar, container port `intake` 8080 (`POST /deliver`), `METRICS_PORT=8000`, 1Gi `workspace` PVC at `/workspace`.
 
 ## Invariants
 
